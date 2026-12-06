@@ -32,7 +32,14 @@ fn bind_version<I: Proxy>(advertised_version: u32) -> u32 {
 #[derive(Debug)]
 pub(crate) struct ClipBoardListenMessage {
     pub _mime_types: Vec<String>,
-    pub is_initial: bool,
+    pub selection: SelectionChange,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SelectionChange {
+    Initial,
+    Changed,
+    Cleared,
 }
 
 enum DataControlManager {
@@ -55,14 +62,26 @@ pub(crate) struct WlClipboardListener {
     mime_types: Vec<String>,
     queue: Option<Arc<Mutex<EventQueue<Self>>>>,
     exit_flag: Arc<AtomicBool>,
-    copied: bool,
     // The first selection event is the existing state, even when its offer is null.
     selection_received: bool,
-    // A later selection in the same dispatch batch must be reported as a live change.
-    initial_selection: bool,
+    pending_selection: Option<SelectionChange>,
 }
 
 impl WlClipboardListener {
+    pub(crate) fn empty_check(&self) -> crate::ClipboardEmptyCheck {
+        use wl_clipboard_rs::paste::{get_mime_types, ClipboardType, Error, Seat};
+
+        let name = self.seat_name.clone();
+        Arc::new(move || {
+            let seat = name.as_deref().map(Seat::Specific).unwrap_or(Seat::Unspecified);
+            match get_mime_types(ClipboardType::Regular, seat) {
+                Ok(_) => Ok(false),
+                Err(Error::ClipboardEmpty) => Ok(true),
+                Err(error) => Err(io::Error::other(error)),
+            }
+        })
+    }
+
     pub(crate) fn init(exit_flag: Arc<AtomicBool>) -> Result<Self, io::Error> {
         let conn = Connection::connect_to_env().map_err(|_| {
             io::Error::new(
@@ -85,9 +104,8 @@ impl WlClipboardListener {
             mime_types: Vec::new(),
             queue: None,
             exit_flag,
-            copied: false,
             selection_received: false,
-            initial_selection: false,
+            pending_selection: None,
         };
         event_queue.blocking_dispatch(&mut state).map_err(|e| {
             io::Error::new(io::ErrorKind::Other, format!("Inital dispatch failed: {e}"))
@@ -192,6 +210,16 @@ impl WlClipboardListener {
         }
     }
 
+    fn selection_changed(&mut self, has_offer: bool) {
+        let was_ready = std::mem::replace(&mut self.selection_received, true);
+        self.pending_selection = match (was_ready, has_offer) {
+            (false, false) => None,
+            (false, true) => Some(SelectionChange::Initial),
+            (true, true) => Some(SelectionChange::Changed),
+            (true, false) => Some(SelectionChange::Cleared),
+        };
+    }
+
     fn get_message(&mut self) -> Result<ClipBoardListenMessage, io::Error> {
         let Some(queue) = self.queue.clone() else {
             return Err(io::Error::new(
@@ -215,9 +243,11 @@ impl WlClipboardListener {
             }
 
             // Initialization may already have dispatched a selection event.
-            if self.copied {
-                self.copied = false;
-                break;
+            if let Some(selection) = self.pending_selection.take() {
+                return Ok(ClipBoardListenMessage {
+                    _mime_types: std::mem::take(&mut self.mime_types),
+                    selection,
+                });
             }
 
             queue
@@ -257,10 +287,6 @@ impl WlClipboardListener {
                 }
             }
         }
-        Ok(ClipBoardListenMessage {
-            _mime_types: std::mem::take(&mut self.mime_types),
-            is_initial: self.initial_selection,
-        })
     }
 }
 
@@ -390,13 +416,10 @@ impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for WlClip
                 }
             }
             ext_data_control_device_v1::Event::Selection { id } => {
-                let initial = !std::mem::replace(&mut state.selection_received, true);
-                state.initial_selection = initial;
-                let Some(offer) = id else {
-                    return;
-                };
-                offer.destroy();
-                state.copied = true;
+                state.selection_changed(id.is_some());
+                if let Some(offer) = id {
+                    offer.destroy();
+                }
             }
             _ => {}
         }
@@ -480,13 +503,10 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for WlCl
                 }
             }
             zwlr_data_control_device_v1::Event::Selection { id } => {
-                let initial = !std::mem::replace(&mut state.selection_received, true);
-                state.initial_selection = initial;
-                let Some(offer) = id else {
-                    return;
-                };
-                offer.destroy();
-                state.copied = true;
+                state.selection_changed(id.is_some());
+                if let Some(offer) = id {
+                    offer.destroy();
+                }
             }
             _ => {
                 println!("unhandled event: {:?}", event);
@@ -553,9 +573,8 @@ mod tests {
             mime_types: Vec::new(),
             queue: None,
             exit_flag: Arc::new(AtomicBool::new(false)),
-            copied: false,
             selection_received: false,
-            initial_selection: false,
+            pending_selection: None,
         }
     }
 
@@ -567,19 +586,18 @@ mod tests {
         let connection = Connection::from_socket(client).expect("Create a Wayland connection");
         let queue = connection.new_event_queue::<WlClipboardListener>();
         let device = I::inert(connection.backend().downgrade());
-        for (received, copied, offers, expected) in [
-            (false, false, &[true][..], Some(true)),
-            (false, false, &[false][..], None),
-            (false, false, &[false, true][..], Some(false)),
-            (false, false, &[true, true][..], Some(false)),
-            (false, false, &[true, false][..], Some(false)),
-            (true, true, &[false][..], Some(false)),
-            (true, false, &[false][..], None),
+        use SelectionChange::{Changed, Cleared, Initial};
+        for (received, offers, expected) in [
+            (false, &[true][..], Some(Initial)),
+            (false, &[false][..], None),
+            (false, &[false, true][..], Some(Changed)),
+            (false, &[true, true][..], Some(Changed)),
+            (false, &[true, false][..], Some(Cleared)),
+            (true, &[false][..], Some(Cleared)),
+            (true, &[false, true][..], Some(Changed)),
         ] {
             let mut state = listener();
-            state.copied = copied;
             state.selection_received = received;
-            state.initial_selection = received;
             for &has_offer in offers {
                 let id = has_offer.then(|| O::inert(connection.backend().downgrade()));
                 <WlClipboardListener as Dispatch<I, ()>>::event(
@@ -593,9 +611,9 @@ mod tests {
             }
             assert!(state.selection_received);
             assert_eq!(
-                state.copied.then_some(state.initial_selection),
+                state.pending_selection,
                 expected,
-                "received={received}, copied={copied}, offers={offers:?}",
+                "received={received}, offers={offers:?}",
             );
         }
     }

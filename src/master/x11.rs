@@ -10,6 +10,8 @@ use x11rb::protocol::xfixes;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::ConnectionExt;
 
+mod mutter;
+
 ///Shutdown channel
 ///
 ///On drop requests shutdown to gracefully close clipboard listener as soon as possible.
@@ -81,6 +83,7 @@ impl<H: ClipboardHandler> Master<H> {
             return Err(io::Error::new(io::ErrorKind::Other, error));
         }
 
+        let mutter = mutter::Bridge::detect(&clipboard.getter);
         let mut result = Ok(());
         let mut ready_notified = false;
         'main: loop {
@@ -160,12 +163,33 @@ impl<H: ClipboardHandler> Master<H> {
 
             'poll: loop {
                 match clipboard.getter.connection.poll_for_event_with_sequence() {
-                    Ok(Some((_, seq))) if seq >= sequence_number => {
-                        match self.handler.on_clipboard_change() {
-                            CallbackResult::Next => break 'poll,
+                    Ok(Some((event, seq))) if seq >= sequence_number => {
+                        let callback = match event {
+                            x11rb::protocol::Event::XfixesSelectionNotify(notify)
+                                if notify.selection == selection && notify.owner == x11rb::NONE =>
+                            {
+                                let check: fn() -> io::Result<bool> = Self::x11_selection_is_empty;
+                                self.handler.on_clipboard_cleared(Arc::new(check))
+                            }
+                            x11rb::protocol::Event::XfixesSelectionNotify(notify)
+                                if notify.selection == selection =>
+                            {
+                                match mutter.as_ref().and_then(|bridge| bridge.clear_check(notify.owner)) {
+                                    Some(check) => self.handler.on_clipboard_cleared(check),
+                                    None => self.handler.on_clipboard_change(),
+                                }
+                            }
+                            _ => self.handler.on_clipboard_change(),
+                        };
+                        match callback {
+                            // Re-subscribing here would discard selection changes already in the queue.
+                            CallbackResult::Next => match self.recv.lock().unwrap().try_recv() {
+                                Err(mpsc::TryRecvError::Empty) => continue 'poll,
+                                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break 'main,
+                            },
                             CallbackResult::Stop => break 'main,
                             CallbackResult::StopWithError(error) => {
-                                result =  Err(error);
+                                result = Err(error);
                                 break 'main;
                             }
                         }
@@ -227,6 +251,16 @@ impl<H: ClipboardHandler> Master<H> {
         }
     }
 
+    fn x11_selection_is_empty() -> io::Result<bool> {
+        let clipboard = Self::x11_clipboard().as_ref()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let getter = &clipboard.getter;
+        let reply = getter.connection
+            .get_selection_owner(getter.atoms.clipboard).map_err(io::Error::other)?
+            .reply().map_err(io::Error::other)?;
+        Ok(reply.owner == x11rb::NONE)
+    }
+
     ///Gets one time initialized x11 clipboard.
     ///
     ///This is only available on linux
@@ -262,16 +296,17 @@ impl<H: ClipboardHandler> Master<H> {
         });
 
         let mut result = Ok(());
-        use super::wayland::WlClipboardListener;
+        use super::wayland::{SelectionChange, WlClipboardListener};
         match WlClipboardListener::init(exit_flag.clone()) {
             Ok(listener) => {
+                let still_empty = listener.empty_check();
                 self.handler.on_clipboard_ready();
                 for context in listener.into_iter() {
                     if exit_flag.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                    let is_initial = match context {
-                        Ok(context) => context.is_initial,
+                    let selection = match context {
+                        Ok(context) => context.selection,
                         Err(error) => {
                             let error = io::Error::new(
                                 io::ErrorKind::Other,
@@ -290,10 +325,10 @@ impl<H: ClipboardHandler> Master<H> {
                             }
                         }
                     };
-                    let callback_result = if is_initial {
-                        self.handler.on_clipboard_initial_selection()
-                    } else {
-                        self.handler.on_clipboard_change()
+                    let callback_result = match selection {
+                        SelectionChange::Initial => self.handler.on_clipboard_initial_selection(),
+                        SelectionChange::Changed => self.handler.on_clipboard_change(),
+                        SelectionChange::Cleared => self.handler.on_clipboard_cleared(still_empty.clone()),
                     };
                     match callback_result {
                         CallbackResult::StopWithError(error) => {
