@@ -1,5 +1,3 @@
-use super::pasteboard_is_empty;
-use objc::{msg_send, runtime::Object, sel, sel_impl};
 use std::io;
 
 #[derive(PartialEq)]
@@ -10,22 +8,22 @@ pub(super) enum PasteboardState {
 }
 
 impl PasteboardState {
-    pub(super) fn new(pasteboard: &Object) -> Self {
-        Self::Observed(unsafe { msg_send![pasteboard, changeCount] })
-    }
-
     pub(super) fn poll(
         &mut self,
-        pasteboard: &Object,
+        count: isize,
+        read_empty: impl FnOnce() -> io::Result<bool>,
         on_clear_pending: impl FnOnce(),
     ) -> Option<io::Result<bool>> {
-        let count: isize = unsafe { msg_send![pasteboard, changeCount] };
         if *self == Self::Observed(count) {
             return None;
         }
         // A local copy can publish items after clearContents without changing the count again.
-        match pasteboard_is_empty(pasteboard) {
+        match read_empty() {
             Ok(true) if *self == Self::Cleared(count) => None,
+            Err(error) if *self == Self::Cleared(count) => {
+                eprintln!("Unable to recheck cleared pasteboard: {error}");
+                None
+            }
             Ok(true) if *self == Self::PendingClear(count) => {
                 *self = Self::Cleared(count);
                 Some(Ok(true))
@@ -45,53 +43,34 @@ impl PasteboardState {
 
 #[cfg(test)]
 #[test]
+fn confirmed_clear_retries_a_failed_read_until_publication() {
+    const COUNT: isize = 1;
+    let mut state = PasteboardState::Cleared(COUNT);
+    let failed = || Err(io::Error::other("item count unavailable"));
+    assert!(state.poll(COUNT, failed, || {}).is_none());
+    assert!(state == PasteboardState::Cleared(COUNT));
+    assert!(!state.poll(COUNT, || Ok(false), || {}).unwrap().unwrap());
+}
+
+#[cfg(test)]
+#[test]
 fn local_copy_is_reported_even_when_publication_keeps_the_change_count() {
-    use objc::{
-        class, msg_send,
-        rc::autoreleasepool,
-        runtime::{Object, BOOL, YES},
-        sel, sel_impl,
+    let mut state = PasteboardState::Observed(0);
+    let mut sample = |count, empty| {
+        let mut pending = false;
+        let change = state
+            .poll(count, || Ok(empty), || pending = true)
+            .transpose()
+            .unwrap();
+        (change, pending)
     };
-    use objc_foundation::{INSString, NSString};
-    use std::cell::Cell;
+    assert_eq!(sample(0, true), (None, false));
+    assert_eq!(sample(1, true), (None, true));
+    assert_eq!(sample(1, false), (Some(false), false));
 
-    autoreleasepool(|| unsafe {
-        let board: *mut Object = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
-        let board = board.as_ref().unwrap();
-        let mut state = PasteboardState::new(board);
-        let snapshot_current = Cell::new(true);
-        let mut next = || {
-            state
-                .poll(board, || snapshot_current.set(false))
-                .transpose()
-                .unwrap()
-        };
-        let clear = || {
-            let _: isize = msg_send![board, clearContents];
-        };
-        let publish = || {
-            let text = NSString::from_str("local copy");
-            let format = NSString::from_str("public.utf8-plain-text");
-            let success: BOOL = msg_send![board, setString:&*text forType:&*format];
-            assert_eq!(success, YES);
-        };
-
-        clear();
-        assert_eq!(next(), None);
-        assert!(
-            !snapshot_current.get(),
-            "a queued snapshot survived the first empty poll"
-        );
-        publish();
-        assert_eq!(next(), Some(false));
-
-        clear();
-        assert_eq!(next(), None);
-        assert_eq!(next(), Some(true));
-        assert_eq!(next(), None);
-        publish();
-        assert_eq!(next(), Some(false));
-        assert_eq!(next(), None);
-        let _: () = msg_send![board, releaseGlobally];
-    });
+    assert_eq!(sample(2, true), (None, true));
+    assert_eq!(sample(2, true), (Some(true), false));
+    assert_eq!(sample(2, true), (None, false));
+    assert_eq!(sample(2, false), (Some(false), false));
+    assert_eq!(sample(2, false), (None, false));
 }

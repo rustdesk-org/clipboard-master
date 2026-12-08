@@ -52,8 +52,11 @@ enum DataControlDevice {
     Zwlr(zwlr_data_control_device_v1::ZwlrDataControlDeviceV1),
 }
 
+#[derive(Default)]
 pub(crate) struct WlClipboardListener {
     seat: Option<wl_seat::WlSeat>,
+    // Registry name of the seat to bind when rechecking on a fresh connection.
+    seat_global: Option<u32>,
     seat_name: Option<String>,
     seat_name_supported: bool,
     data_manager: Option<DataControlManager>,
@@ -69,16 +72,27 @@ pub(crate) struct WlClipboardListener {
 
 impl WlClipboardListener {
     pub(crate) fn empty_check(&self) -> crate::ClipboardEmptyCheck {
-        use wl_clipboard_rs::paste::{get_mime_types, ClipboardType, Error, Seat};
-
-        let name = self.seat_name.clone();
+        let seat_global = self.seat_global;
+        let seat_name = self.seat_name.clone();
         Arc::new(move || {
-            let seat = name.as_deref().map(Seat::Specific).unwrap_or(Seat::Unspecified);
-            match get_mime_types(ClipboardType::Regular, seat) {
-                Ok(_) => Ok(false),
-                Err(Error::ClipboardEmpty) => Ok(true),
-                Err(error) => Err(io::Error::other(error)),
+            let conn = Connection::connect_to_env().map_err(io::Error::other)?;
+            let mut queue = conn.new_event_queue();
+            let mut probe = Self {
+                seat_global,
+                ..Self::default()
+            };
+            conn.display().get_registry(&queue.handle(), ());
+            probe.initialize_data_device(&mut queue)?;
+            if probe.seat_name != seat_name {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Monitored Wayland seat changed",
+                ));
             }
+            Ok(matches!(
+                probe.pending_selection,
+                None | Some(SelectionChange::Cleared)
+            ))
         })
     }
 
@@ -94,18 +108,9 @@ impl WlClipboardListener {
         let display = conn.display();
 
         display.get_registry(&qhandle, ());
-        let mut state = WlClipboardListener {
-            seat: None,
-            seat_name: None,
-            seat_name_supported: false,
-            data_manager: None,
-            data_device: None,
-            terminated_reason: None,
-            mime_types: Vec::new(),
-            queue: None,
+        let mut state = Self {
             exit_flag,
-            selection_received: false,
-            pending_selection: None,
+            ..Self::default()
         };
         event_queue.blocking_dispatch(&mut state).map_err(|e| {
             io::Error::new(io::ErrorKind::Other, format!("Inital dispatch failed: {e}"))
@@ -130,9 +135,13 @@ impl WlClipboardListener {
     }
 
     fn initialize_data_device(&mut self, queue: &mut EventQueue<Self>) -> io::Result<()> {
-        self.set_data_device(&queue.handle());
         // Both protocols send an initial selection, including an empty one, after binding.
         self.wait_for_initial_selection(|state| {
+            if state.data_device.is_none()
+                && (!state.seat_name_supported || state.seat_name.is_some())
+            {
+                state.set_data_device(&queue.handle());
+            }
             let dispatched = queue.dispatch_pending(state)?;
             if dispatched > 0 {
                 return Ok(dispatched);
@@ -230,7 +239,7 @@ impl WlClipboardListener {
         let mut queue = queue
             .lock()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Cannot lock queue: {e}")))?;
-        loop {
+        let selection = loop {
             if let Some(reason) = self.terminated_reason.take() {
                 return Err(io::Error::new(io::ErrorKind::Other, reason));
             }
@@ -244,10 +253,7 @@ impl WlClipboardListener {
 
             // Initialization may already have dispatched a selection event.
             if let Some(selection) = self.pending_selection.take() {
-                return Ok(ClipBoardListenMessage {
-                    _mime_types: std::mem::take(&mut self.mime_types),
-                    selection,
-                });
+                break selection;
             }
 
             queue
@@ -286,7 +292,11 @@ impl WlClipboardListener {
                     ));
                 }
             }
-        }
+        };
+        Ok(ClipBoardListenMessage {
+            _mime_types: std::mem::take(&mut self.mime_types),
+            selection,
+        })
     }
 }
 
@@ -316,7 +326,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlClipboardListener {
         } = event
         {
             if interface == wl_seat::WlSeat::interface().name {
+                if state.seat_global.is_some_and(|target| target != name) {
+                    return;
+                }
                 if state.seat.is_none() {
+                    state.seat_global = Some(name);
                     state.seat_name_supported = version >= WL_SEAT_NAME_VERSION;
                     state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(
                         name,
@@ -563,19 +577,7 @@ mod tests {
     const TEST_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
     fn listener() -> WlClipboardListener {
-        WlClipboardListener {
-            seat: None,
-            seat_name: None,
-            seat_name_supported: false,
-            data_manager: None,
-            data_device: None,
-            terminated_reason: None,
-            mime_types: Vec::new(),
-            queue: None,
-            exit_flag: Arc::new(AtomicBool::new(false)),
-            selection_received: false,
-            pending_selection: None,
-        }
+        WlClipboardListener::default()
     }
 
     fn assert_selection_batches<I: Proxy, O: Proxy>(event: fn(Option<O>) -> I::Event)
@@ -611,8 +613,7 @@ mod tests {
             }
             assert!(state.selection_received);
             assert_eq!(
-                state.pending_selection,
-                expected,
+                state.pending_selection, expected,
                 "received={received}, offers={offers:?}",
             );
         }

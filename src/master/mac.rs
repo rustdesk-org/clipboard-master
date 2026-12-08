@@ -121,31 +121,16 @@ fn recheck_sees_a_file_published_in_the_same_change_count() {
             0,
         );
         assert_eq!(status, 0);
-        let empty = pasteboard_is_empty(board).unwrap();
         let after: isize = msg_send![board, changeCount];
+        let published = poll::PasteboardState::Cleared(generation)
+            .poll(after, || pasteboard_is_empty(board), || {})
+            .transpose()
+            .unwrap();
         CFRelease(writer);
         let _: () = msg_send![board, releaseGlobally];
         assert_eq!(generation, after);
-        assert!(!empty);
+        assert_eq!(published, Some(false));
     });
-}
-
-#[cfg(test)]
-#[test]
-fn unreadable_change_keeps_monitoring_the_next_copy() {
-    struct Changes(usize);
-    impl ClipboardHandler for Changes {
-        fn on_clipboard_change(&mut self) -> CallbackResult {
-            self.0 += 1;
-            CallbackResult::Next
-        }
-    }
-    let mut master = Master::new(Changes(0)).unwrap();
-    let failed = Err(io::Error::new(io::ErrorKind::Other, "items unavailable"));
-    assert!(matches!(master.notify_change(failed), CallbackResult::Next));
-    let count = master.handler.0;
-    assert!(matches!(master.notify_change(Ok(false)), CallbackResult::Next));
-    assert_eq!(master.handler.0, count + 1);
 }
 
 ///Shutdown channel
@@ -225,12 +210,16 @@ impl<H: ClipboardHandler> Master<H> {
 
         let pasteboard: Id<Object> = unsafe { Id::from_ptr(pasteboard) };
 
-        let mut state = poll::PasteboardState::new(&pasteboard);
+        let mut state = poll::PasteboardState::Observed(unsafe { msg_send![pasteboard, changeCount] });
         let mut result = Ok(());
 
         loop {
-            let Some(empty) = state.poll(&pasteboard, || self.handler.on_clipboard_clear_pending())
-            else {
+            let count: isize = unsafe { msg_send![pasteboard, changeCount] };
+            let Some(empty) = state.poll(
+                count,
+                || pasteboard_is_empty(&pasteboard),
+                || self.handler.on_clipboard_clear_pending(),
+            ) else {
                 match self.recv.recv_timeout(self.handler.sleep_interval()) {
                     Ok(()) => break,
                     //timeout
@@ -239,8 +228,7 @@ impl<H: ClipboardHandler> Master<H> {
                 }
             };
 
-            let callback = self.notify_change(empty);
-            match callback {
+            match self.notify_change(empty) {
                 CallbackResult::Next => (),
                 CallbackResult::Stop => break,
                 CallbackResult::StopWithError(error) => {

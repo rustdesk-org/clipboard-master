@@ -53,15 +53,16 @@ impl Bridge {
         if owner & !self.0.resource_mask != self.0.resource_base {
             return None;
         }
-        let check = move || targets_refused(owner).map_err(io::Error::other);
+        let check = move || targets_refused(owner, true).map_err(io::Error::other);
         // A failed or inconclusive probe must still deliver the ordinary change.
-        matches!(check(), Ok(true)).then(|| Arc::new(check) as ClipboardEmptyCheck)
+        matches!(targets_refused(owner, false), Ok(true))
+            .then(|| Arc::new(check) as ClipboardEmptyCheck)
     }
 }
 
 // Mutter can keep its X11 bridge window as owner after a native clear. It refuses
 // TARGETS when there are no MIME types, and advertises even unsupported types otherwise.
-fn targets_refused(owner: Window) -> Result<bool, Error> {
+fn targets_refused(owner: Window, recheck: bool) -> Result<bool, Error> {
     const REPLY_TIMEOUT: Duration = Duration::from_millis(250);
     const REPLY_INTERVAL: Duration = Duration::from_millis(2);
     // A private requestor keeps this conversion and its reply out of the listener's event queue.
@@ -70,8 +71,10 @@ fn targets_refused(owner: Window) -> Result<bool, Error> {
     let selection = ctx.atoms.clipboard;
     let current_owner =
         || -> Result<Window, Error> { Ok(conn.get_selection_owner(selection)?.reply()?.owner) };
-    if current_owner()? != owner {
-        return Ok(false);
+    let current = current_owner()?;
+    if current != owner {
+        // A queued ownerless notification reports its own clear. A delayed check sees it now.
+        return Ok(recheck && current == NONE);
     }
     conn.convert_selection(
         ctx.window,
@@ -82,18 +85,57 @@ fn targets_refused(owner: Window) -> Result<bool, Error> {
     )?
     .check()?;
     let deadline = Instant::now() + REPLY_TIMEOUT;
-    while Instant::now() < deadline {
+    let refused = loop {
         match conn.poll_for_event()? {
             Some(Event::SelectionNotify(event))
                 if event.requestor == ctx.window
                     && event.selection == selection
                     && event.target == ctx.atoms.targets =>
             {
-                return Ok(event.property == NONE && current_owner()? == owner);
+                break Ok(event.property == NONE);
             }
+            _ if Instant::now() >= deadline => break Err(Error::Timeout),
             Some(_) => {}
             None => std::thread::sleep(REPLY_INTERVAL),
         }
+    };
+    let current = current_owner()?;
+    if current == owner {
+        refused
+    } else {
+        Ok(recheck && current == NONE)
     }
-    Err(Error::Timeout)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an isolated X11 clipboard, run under xvfb-run"]
+fn recheck_observes_an_owner_that_disappears() {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    let ctx = Context::new(None).unwrap();
+    let set_owner = |owner| {
+        ctx.connection
+            .set_selection_owner(owner, ctx.atoms.clipboard, CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    set_owner(NONE);
+    assert!(!targets_refused(ctx.window, false).unwrap());
+    assert!(targets_refused(ctx.window, true).unwrap());
+
+    set_owner(ctx.window);
+    std::thread::scope(|scope| {
+        let recheck = scope.spawn(|| targets_refused(ctx.window, true));
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(Event::SelectionRequest(_)) = ctx.connection.poll_for_event().unwrap() {
+                set_owner(NONE);
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing TARGETS request");
+            std::thread::yield_now();
+        }
+        assert!(recheck.join().unwrap().unwrap());
+    });
 }
