@@ -10,6 +10,8 @@ use x11rb::protocol::xfixes;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::ConnectionExt;
 
+mod mutter;
+
 ///Shutdown channel
 ///
 ///On drop requests shutdown to gracefully close clipboard listener as soon as possible.
@@ -76,17 +78,23 @@ impl<H: ClipboardHandler> Master<H> {
             }
         };
 
+        // Clipboard::load consumes events on its getter, so subscribe on a separate connection.
+        let (events, screen_index) = x11rb::connect(None).map_err(io::Error::other)?;
+        xfixes::query_version(&events, 5, 0).map_err(io::Error::other)?
+            .reply().map_err(io::Error::other)?;
 
-        if let Err(error) = xfixes::query_version(&clipboard.getter.connection, 5, 0) {
-            return Err(io::Error::new(io::ErrorKind::Other, error));
-        }
-
+        let mutter = mutter::Bridge::detect(&clipboard.getter);
+        let getter = &clipboard.getter;
+        let selection = getter.atoms.clipboard;
+        let still_empty: crate::ClipboardEmptyCheck = Arc::new(move || {
+            let reply = getter.connection.get_selection_owner(selection).map_err(io::Error::other)?
+                .reply().map_err(io::Error::other)?;
+            Ok(reply.owner == x11rb::NONE)
+        });
         let mut result = Ok(());
         let mut ready_notified = false;
         'main: loop {
-            let selection = clipboard.getter.atoms.clipboard;
-
-            let screen = match clipboard.getter.connection.setup().roots.get(clipboard.getter.screen) {
+            let screen = match events.setup().roots.get(screen_index) {
                 Some(screen) => screen,
                 None => match self.handler.on_clipboard_error(io::Error::new(io::ErrorKind::Other, "Screen is not available")) {
                     CallbackResult::Next => continue,
@@ -98,26 +106,14 @@ impl<H: ClipboardHandler> Master<H> {
                 }
             };
 
-            // Clear selection sources...
             let cookie = xfixes::select_selection_input(
-                &clipboard.getter.connection,
-                screen.root,
-                clipboard.getter.atoms.primary,
-                xfixes::SelectionEventMask::default()
-            ).and_then(|_| xfixes::select_selection_input(
-                &clipboard.getter.connection,
-                screen.root,
-                clipboard.getter.atoms.clipboard,
-                xfixes::SelectionEventMask::default()
-            // ...and set the one requested now
-            )).and_then(|_| xfixes::select_selection_input(
-                &clipboard.getter.connection,
+                &events,
                 screen.root,
                 selection,
                 xfixes::SelectionEventMask::SET_SELECTION_OWNER | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
-            ));
+            );
 
-            if let Err(error) = clipboard.getter.connection.flush() {
+            if let Err(error) = events.flush() {
                 match self.handler.on_clipboard_error(io::Error::new(io::ErrorKind::Other, error)) {
                     CallbackResult::Next => continue,
                     CallbackResult::Stop => break,
@@ -159,18 +155,34 @@ impl<H: ClipboardHandler> Master<H> {
             }
 
             'poll: loop {
-                match clipboard.getter.connection.poll_for_event_with_sequence() {
-                    Ok(Some((_, seq))) if seq >= sequence_number => {
-                        match self.handler.on_clipboard_change() {
-                            CallbackResult::Next => break 'poll,
+                if !matches!(self.recv.lock().unwrap().try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    break 'main;
+                }
+                match events.poll_for_event_with_sequence() {
+                    Ok(Some((x11rb::protocol::Event::XfixesSelectionNotify(event), seq)))
+                        if seq >= sequence_number && event.selection == selection =>
+                    {
+                        let check = if event.owner == x11rb::NONE {
+                            Some(still_empty.clone())
+                        } else {
+                            mutter.as_ref().and_then(|bridge| bridge.clear_check(event.owner))
+                        };
+                        let callback = match check {
+                            Some(check) => self.handler.on_clipboard_cleared(check),
+                            None => self.handler.on_clipboard_change(),
+                        };
+                        match callback {
+                            // Re-subscribing here would discard selection changes already in the queue.
+                            CallbackResult::Next => continue 'poll,
                             CallbackResult::Stop => break 'main,
                             CallbackResult::StopWithError(error) => {
-                                result =  Err(error);
+                                result = Err(error);
                                 break 'main;
                             }
                         }
                     },
-                    Ok(_) => {
+                    Ok(Some(_)) => continue 'poll,
+                    Ok(None) => {
                         match self.recv.lock().unwrap().recv_timeout(self.handler.sleep_interval()) {
                             Ok(()) => break 'main,
                             //timeout
@@ -196,20 +208,6 @@ impl<H: ClipboardHandler> Master<H> {
                 }
             }
 
-            let delete = clipboard.getter.connection.delete_property(clipboard.getter.window, clipboard.getter.atoms.property)
-                                                    .map_err(|error| io::Error::new(io::ErrorKind::Other, error))
-                                                    .and_then(|cookie| cookie.check().map_err(|error| io::Error::new(io::ErrorKind::Other, error)));
-            if let Err(error) = delete {
-                match self.handler.on_clipboard_error(error) {
-                    CallbackResult::Next => (),
-                    CallbackResult::Stop => break,
-                    CallbackResult::StopWithError(error) => {
-                        result = Err(error);
-                        break;
-                    }
-                }
-            }
-
             match self.recv.lock().unwrap().recv_timeout(self.handler.sleep_interval()) {
                 Ok(()) => break,
                 //timeout
@@ -218,13 +216,7 @@ impl<H: ClipboardHandler> Master<H> {
             }
         }
 
-        match clipboard.getter.connection.delete_property(clipboard.getter.window, clipboard.getter.atoms.property) {
-            Ok(cookie) => match cookie.check() {
-                Ok(_) => result,
-                Err(error) => Err(io::Error::new(io::ErrorKind::Other, error)),
-            },
-            Err(error) => Err(io::Error::new(io::ErrorKind::Other, error)),
-        }
+        result
     }
 
     ///Gets one time initialized x11 clipboard.
@@ -262,16 +254,17 @@ impl<H: ClipboardHandler> Master<H> {
         });
 
         let mut result = Ok(());
-        use super::wayland::WlClipboardListener;
+        use super::wayland::{SelectionChange, WlClipboardListener};
         match WlClipboardListener::init(exit_flag.clone()) {
             Ok(listener) => {
+                let still_empty = listener.empty_check();
                 self.handler.on_clipboard_ready();
                 for context in listener.into_iter() {
                     if exit_flag.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                    let is_initial = match context {
-                        Ok(context) => context.is_initial,
+                    let selection = match context {
+                        Ok(context) => context.selection,
                         Err(error) => {
                             let error = io::Error::new(
                                 io::ErrorKind::Other,
@@ -290,10 +283,10 @@ impl<H: ClipboardHandler> Master<H> {
                             }
                         }
                     };
-                    let callback_result = if is_initial {
-                        self.handler.on_clipboard_initial_selection()
-                    } else {
-                        self.handler.on_clipboard_change()
+                    let callback_result = match selection {
+                        SelectionChange::Initial => self.handler.on_clipboard_initial_selection(),
+                        SelectionChange::Changed => self.handler.on_clipboard_change(),
+                        SelectionChange::Cleared => self.handler.on_clipboard_cleared(still_empty.clone()),
                     };
                     match callback_result {
                         CallbackResult::StopWithError(error) => {

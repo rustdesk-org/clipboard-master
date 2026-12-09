@@ -47,10 +47,24 @@ use std::io;
 mod master;
 pub use master::{Master, Shutdown};
 
+///Checks whether the clipboard that emitted a clear notification is still empty.
+pub type ClipboardEmptyCheck = std::sync::Arc<dyn Fn() -> io::Result<bool> + Send + Sync>;
+
 ///Describes Clipboard handler
 pub trait ClipboardHandler {
     ///Callback to call on clipboard change.
     fn on_clipboard_change(&mut self) -> CallbackResult;
+
+    /// Called on the first empty macOS pasteboard sample so consumers can invalidate snapshots
+    /// while waiting for a confirmed clear or a completed copy.
+    fn on_clipboard_clear_pending(&mut self) {}
+
+    ///Called when a backend reports that the regular clipboard was cleared during monitoring.
+    ///Handlers that do not distinguish clears receive a normal change notification.
+    ///A consumer that processes notifications later can recheck the originating clipboard.
+    fn on_clipboard_cleared(&mut self, _still_empty: ClipboardEmptyCheck) -> CallbackResult {
+        self.on_clipboard_change()
+    }
 
     ///Called once after the X11 or Wayland backend subscribes to clipboard changes,
     ///even when the clipboard is empty, and before the first change callback.
@@ -61,7 +75,7 @@ pub trait ClipboardHandler {
     ///Defaults to a normal change notification for backwards compatibility.
     ///This callback is not guaranteed on startup and is not a readiness signal.
     ///An empty initial selection produces no callback. An initial selection batched
-    ///with a later change is reported through `on_clipboard_change()` instead.
+    ///with a later change is reported through the corresponding live callback.
     fn on_clipboard_initial_selection(&mut self) -> CallbackResult {
         self.on_clipboard_change()
     }
@@ -118,5 +132,19 @@ mod tests {
             CallbackResult::Stop
         ));
         assert!(handler.called);
+    }
+
+    #[test]
+    fn clipboard_clear_notifies_existing_handlers() {
+        struct Handler;
+        impl ClipboardHandler for Handler {
+            fn on_clipboard_change(&mut self) -> CallbackResult {
+                CallbackResult::Stop
+            }
+        }
+        assert!(matches!(
+            Handler.on_clipboard_cleared(std::sync::Arc::new(|| Ok(true))),
+            CallbackResult::Stop
+        ));
     }
 }

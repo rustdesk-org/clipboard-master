@@ -14,3 +14,7 @@ pub use x11::{Master, Shutdown};
 mod mac;
 #[cfg(target_os="macos")]
 pub use mac::{Master, Shutdown};
+
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "mac/poll.rs"]
+mod mac_poll;

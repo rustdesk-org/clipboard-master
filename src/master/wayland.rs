@@ -32,7 +32,14 @@ fn bind_version<I: Proxy>(advertised_version: u32) -> u32 {
 #[derive(Debug)]
 pub(crate) struct ClipBoardListenMessage {
     pub _mime_types: Vec<String>,
-    pub is_initial: bool,
+    pub selection: SelectionChange,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SelectionChange {
+    Initial,
+    Changed,
+    Cleared,
 }
 
 enum DataControlManager {
@@ -45,8 +52,11 @@ enum DataControlDevice {
     Zwlr(zwlr_data_control_device_v1::ZwlrDataControlDeviceV1),
 }
 
+#[derive(Default)]
 pub(crate) struct WlClipboardListener {
     seat: Option<wl_seat::WlSeat>,
+    // Registry name of the seat to bind when rechecking on a fresh connection.
+    seat_global: Option<u32>,
     seat_name: Option<String>,
     seat_name_supported: bool,
     data_manager: Option<DataControlManager>,
@@ -55,14 +65,47 @@ pub(crate) struct WlClipboardListener {
     mime_types: Vec<String>,
     queue: Option<Arc<Mutex<EventQueue<Self>>>>,
     exit_flag: Arc<AtomicBool>,
-    copied: bool,
     // The first selection event is the existing state, even when its offer is null.
     selection_received: bool,
-    // A later selection in the same dispatch batch must be reported as a live change.
-    initial_selection: bool,
+    pending_selection: Option<SelectionChange>,
 }
 
 impl WlClipboardListener {
+    pub(crate) fn empty_check(&self) -> crate::ClipboardEmptyCheck {
+        let seat_global = self.seat_global;
+        let seat_name = self.seat_name.clone();
+        Arc::new(move || {
+            let conn = Connection::connect_to_env().map_err(io::Error::other)?;
+            let mut queue = conn.new_event_queue();
+            let mut probe = Self {
+                seat_global,
+                ..Self::default()
+            };
+            conn.display().get_registry(&queue.handle(), ());
+            // The first roundtrip binds the globals, the second delivers the seat name.
+            for _ in 0..2 {
+                queue.roundtrip(&mut probe).map_err(io::Error::other)?;
+            }
+            if probe.seat_name != seat_name {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Monitored Wayland seat changed",
+                ));
+            }
+            probe.set_data_device(&queue.handle());
+            queue.roundtrip(&mut probe).map_err(io::Error::other)?;
+            // KWin 5.27 sends no initial selection for an empty clipboard. Report an unknown
+            // state at once rather than wait for an event that will not arrive.
+            if !probe.selection_received {
+                return Err(io::Error::other("Compositor sent no initial selection"));
+            }
+            Ok(matches!(
+                probe.pending_selection,
+                None | Some(SelectionChange::Cleared)
+            ))
+        })
+    }
+
     pub(crate) fn init(exit_flag: Arc<AtomicBool>) -> Result<Self, io::Error> {
         let conn = Connection::connect_to_env().map_err(|_| {
             io::Error::new(
@@ -75,19 +118,9 @@ impl WlClipboardListener {
         let display = conn.display();
 
         display.get_registry(&qhandle, ());
-        let mut state = WlClipboardListener {
-            seat: None,
-            seat_name: None,
-            seat_name_supported: false,
-            data_manager: None,
-            data_device: None,
-            terminated_reason: None,
-            mime_types: Vec::new(),
-            queue: None,
+        let mut state = Self {
             exit_flag,
-            copied: false,
-            selection_received: false,
-            initial_selection: false,
+            ..Self::default()
         };
         event_queue.blocking_dispatch(&mut state).map_err(|e| {
             io::Error::new(io::ErrorKind::Other, format!("Inital dispatch failed: {e}"))
@@ -192,6 +225,19 @@ impl WlClipboardListener {
         }
     }
 
+    fn selection_changed(&mut self, has_offer: bool) {
+        // An offer's MIME types follow its data_offer event, which resets the list.
+        // GTK 4 clears the clipboard with a source that offers no MIME types.
+        let has_offer = has_offer && !self.mime_types.is_empty();
+        let was_ready = std::mem::replace(&mut self.selection_received, true);
+        self.pending_selection = match (was_ready, has_offer) {
+            (false, false) => None,
+            (false, true) => Some(SelectionChange::Initial),
+            (true, true) => Some(SelectionChange::Changed),
+            (true, false) => Some(SelectionChange::Cleared),
+        };
+    }
+
     fn get_message(&mut self) -> Result<ClipBoardListenMessage, io::Error> {
         let Some(queue) = self.queue.clone() else {
             return Err(io::Error::new(
@@ -202,7 +248,7 @@ impl WlClipboardListener {
         let mut queue = queue
             .lock()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Cannot lock queue: {e}")))?;
-        loop {
+        let selection = loop {
             if let Some(reason) = self.terminated_reason.take() {
                 return Err(io::Error::new(io::ErrorKind::Other, reason));
             }
@@ -215,9 +261,8 @@ impl WlClipboardListener {
             }
 
             // Initialization may already have dispatched a selection event.
-            if self.copied {
-                self.copied = false;
-                break;
+            if let Some(selection) = self.pending_selection.take() {
+                break selection;
             }
 
             queue
@@ -256,10 +301,11 @@ impl WlClipboardListener {
                     ));
                 }
             }
-        }
+        };
         Ok(ClipBoardListenMessage {
-            _mime_types: std::mem::take(&mut self.mime_types),
-            is_initial: self.initial_selection,
+            // Keep the list: a later read may still deliver the selection event for these types.
+            _mime_types: self.mime_types.clone(),
+            selection,
         })
     }
 }
@@ -290,7 +336,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlClipboardListener {
         } = event
         {
             if interface == wl_seat::WlSeat::interface().name {
+                if state.seat_global.is_some_and(|target| target != name) {
+                    return;
+                }
                 if state.seat.is_none() {
+                    state.seat_global = Some(name);
                     state.seat_name_supported = version >= WL_SEAT_NAME_VERSION;
                     state.seat = Some(registry.bind::<wl_seat::WlSeat, _, _>(
                         name,
@@ -374,7 +424,7 @@ impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for WlClip
         _qhandle: &wayland_client::QueueHandle<Self>,
     ) {
         match event {
-            ext_data_control_device_v1::Event::DataOffer { id: _id } => {}
+            ext_data_control_device_v1::Event::DataOffer { id: _id } => state.mime_types.clear(),
             ext_data_control_device_v1::Event::Finished => {
                 if let Some(DataControlDevice::Ext(device)) = state.data_device.take() {
                     eprintln!(
@@ -390,13 +440,10 @@ impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for WlClip
                 }
             }
             ext_data_control_device_v1::Event::Selection { id } => {
-                let initial = !std::mem::replace(&mut state.selection_received, true);
-                state.initial_selection = initial;
-                let Some(offer) = id else {
-                    return;
-                };
-                offer.destroy();
-                state.copied = true;
+                state.selection_changed(id.is_some());
+                if let Some(offer) = id {
+                    offer.destroy();
+                }
             }
             _ => {}
         }
@@ -464,7 +511,7 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for WlCl
         _qhandle: &wayland_client::QueueHandle<Self>,
     ) {
         match event {
-            zwlr_data_control_device_v1::Event::DataOffer { id: _id } => {}
+            zwlr_data_control_device_v1::Event::DataOffer { id: _id } => state.mime_types.clear(),
             zwlr_data_control_device_v1::Event::Finished => {
                 if let Some(DataControlDevice::Zwlr(device)) = state.data_device.take() {
                     eprintln!(
@@ -480,13 +527,10 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for WlCl
                 }
             }
             zwlr_data_control_device_v1::Event::Selection { id } => {
-                let initial = !std::mem::replace(&mut state.selection_received, true);
-                state.initial_selection = initial;
-                let Some(offer) = id else {
-                    return;
-                };
-                offer.destroy();
-                state.copied = true;
+                state.selection_changed(id.is_some());
+                if let Some(offer) = id {
+                    offer.destroy();
+                }
             }
             _ => {
                 println!("unhandled event: {:?}", event);
@@ -543,45 +587,62 @@ mod tests {
     const TEST_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
     fn listener() -> WlClipboardListener {
-        WlClipboardListener {
-            seat: None,
-            seat_name: None,
-            seat_name_supported: false,
-            data_manager: None,
-            data_device: None,
-            terminated_reason: None,
-            mime_types: Vec::new(),
-            queue: None,
-            exit_flag: Arc::new(AtomicBool::new(false)),
-            copied: false,
-            selection_received: false,
-            initial_selection: false,
-        }
+        WlClipboardListener::default()
     }
 
-    fn assert_selection_batches<I: Proxy, O: Proxy>(event: fn(Option<O>) -> I::Event)
-    where
-        WlClipboardListener: Dispatch<I, ()>,
+    fn assert_selection_batches<I: Proxy, O: Proxy>(
+        data_offer: fn(O) -> I::Event,
+        offer: fn(String) -> O::Event,
+        event: fn(Option<O>) -> I::Event,
+    ) where
+        WlClipboardListener: Dispatch<I, ()> + Dispatch<O, ()>,
     {
         let (client, _server) = UnixStream::pair().expect("Create a Wayland socket pair");
         let connection = Connection::from_socket(client).expect("Create a Wayland connection");
         let queue = connection.new_event_queue::<WlClipboardListener>();
         let device = I::inert(connection.backend().downgrade());
-        for (received, copied, offers, expected) in [
-            (false, false, &[true][..], Some(true)),
-            (false, false, &[false][..], None),
-            (false, false, &[false, true][..], Some(false)),
-            (false, false, &[true, true][..], Some(false)),
-            (false, false, &[true, false][..], Some(false)),
-            (true, true, &[false][..], Some(false)),
-            (true, false, &[false][..], None),
+        use SelectionChange::{Changed, Cleared, Initial};
+        const TEXT: Option<&[&str]> = Some(&["text/plain"]);
+        const EMPTY: Option<&[&str]> = Some(&[]);
+        const NULL: Option<&[&str]> = None;
+        for (received, offers, expected) in [
+            (false, &[TEXT][..], Some(Initial)),
+            (false, &[NULL][..], None),
+            (false, &[NULL, TEXT][..], Some(Changed)),
+            (false, &[TEXT, TEXT][..], Some(Changed)),
+            (false, &[TEXT, NULL][..], Some(Cleared)),
+            (true, &[NULL][..], Some(Cleared)),
+            (true, &[NULL, TEXT][..], Some(Changed)),
+            (false, &[EMPTY][..], None),
+            (true, &[EMPTY][..], Some(Cleared)),
+            (true, &[TEXT, EMPTY][..], Some(Cleared)),
+            (true, &[EMPTY, TEXT][..], Some(Changed)),
         ] {
             let mut state = listener();
-            state.copied = copied;
             state.selection_received = received;
-            state.initial_selection = received;
-            for &has_offer in offers {
-                let id = has_offer.then(|| O::inert(connection.backend().downgrade()));
+            for &mime_types in offers {
+                let id = mime_types.map(|mime_types| {
+                    let id = O::inert(connection.backend().downgrade());
+                    <WlClipboardListener as Dispatch<I, ()>>::event(
+                        &mut state,
+                        &device,
+                        data_offer(id.clone()),
+                        &(),
+                        &connection,
+                        &queue.handle(),
+                    );
+                    for mime_type in mime_types {
+                        <WlClipboardListener as Dispatch<O, ()>>::event(
+                            &mut state,
+                            &id,
+                            offer(mime_type.to_string()),
+                            &(),
+                            &connection,
+                            &queue.handle(),
+                        );
+                    }
+                    id
+                });
                 <WlClipboardListener as Dispatch<I, ()>>::event(
                     &mut state,
                     &device,
@@ -593,9 +654,8 @@ mod tests {
             }
             assert!(state.selection_received);
             assert_eq!(
-                state.copied.then_some(state.initial_selection),
-                expected,
-                "received={received}, copied={copied}, offers={offers:?}",
+                state.pending_selection, expected,
+                "received={received}, offers={offers:?}",
             );
         }
     }
@@ -604,18 +664,22 @@ mod tests {
     fn ext_selection_batches_classify_startup() {
         use ext_data_control_device_v1::{Event, ExtDataControlDeviceV1};
         use ext_data_control_offer_v1::ExtDataControlOfferV1;
-        assert_selection_batches::<ExtDataControlDeviceV1, ExtDataControlOfferV1>(|id| {
-            Event::Selection { id }
-        });
+        assert_selection_batches::<ExtDataControlDeviceV1, ExtDataControlOfferV1>(
+            |id| Event::DataOffer { id },
+            |mime_type| ext_data_control_offer_v1::Event::Offer { mime_type },
+            |id| Event::Selection { id },
+        );
     }
 
     #[test]
     fn zwlr_selection_batches_classify_startup() {
         use zwlr_data_control_device_v1::{Event, ZwlrDataControlDeviceV1};
         use zwlr_data_control_offer_v1::ZwlrDataControlOfferV1;
-        assert_selection_batches::<ZwlrDataControlDeviceV1, ZwlrDataControlOfferV1>(|id| {
-            Event::Selection { id }
-        });
+        assert_selection_batches::<ZwlrDataControlDeviceV1, ZwlrDataControlOfferV1>(
+            |id| Event::DataOffer { id },
+            |mime_type| zwlr_data_control_offer_v1::Event::Offer { mime_type },
+            |id| Event::Selection { id },
+        );
     }
 
     fn assert_silent_peer_initialization(cancel: bool) {
