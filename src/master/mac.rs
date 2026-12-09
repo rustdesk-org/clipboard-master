@@ -22,6 +22,10 @@ extern "C" {
     fn PasteboardGetItemCount(board: PasteboardRef, count: *mut c_ulong) -> i32;
 }
 
+// Apple documents the Pasteboard Manager as not thread safe. The listener and the delayed
+// empty check run on different threads.
+static PASTEBOARD_MANAGER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(value: *const c_void);
@@ -35,6 +39,9 @@ fn pasteboard_is_empty(pasteboard: &Object) -> io::Result<bool> {
         if name.is_null() {
             return Err(io::Error::other("Unable to identify the pasteboard"));
         }
+        let _manager = PASTEBOARD_MANAGER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         // AppKit can cache an empty item list for the entire change count.
         // The owner can publish items after clearContents without advancing it.
         let mut board = std::ptr::null_mut();
