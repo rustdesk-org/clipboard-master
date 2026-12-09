@@ -220,6 +220,9 @@ impl WlClipboardListener {
     }
 
     fn selection_changed(&mut self, has_offer: bool) {
+        // An offer's MIME types follow its data_offer event, which resets the list.
+        // GTK 4 clears the clipboard with a source that offers no MIME types.
+        let has_offer = has_offer && !self.mime_types.is_empty();
         let was_ready = std::mem::replace(&mut self.selection_received, true);
         self.pending_selection = match (was_ready, has_offer) {
             (false, false) => None,
@@ -294,7 +297,8 @@ impl WlClipboardListener {
             }
         };
         Ok(ClipBoardListenMessage {
-            _mime_types: std::mem::take(&mut self.mime_types),
+            // Keep the list: a later read may still deliver the selection event for these types.
+            _mime_types: self.mime_types.clone(),
             selection,
         })
     }
@@ -414,7 +418,7 @@ impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for WlClip
         _qhandle: &wayland_client::QueueHandle<Self>,
     ) {
         match event {
-            ext_data_control_device_v1::Event::DataOffer { id: _id } => {}
+            ext_data_control_device_v1::Event::DataOffer { id: _id } => state.mime_types.clear(),
             ext_data_control_device_v1::Event::Finished => {
                 if let Some(DataControlDevice::Ext(device)) = state.data_device.take() {
                     eprintln!(
@@ -501,7 +505,7 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for WlCl
         _qhandle: &wayland_client::QueueHandle<Self>,
     ) {
         match event {
-            zwlr_data_control_device_v1::Event::DataOffer { id: _id } => {}
+            zwlr_data_control_device_v1::Event::DataOffer { id: _id } => state.mime_types.clear(),
             zwlr_data_control_device_v1::Event::Finished => {
                 if let Some(DataControlDevice::Zwlr(device)) = state.data_device.take() {
                     eprintln!(
@@ -580,28 +584,59 @@ mod tests {
         WlClipboardListener::default()
     }
 
-    fn assert_selection_batches<I: Proxy, O: Proxy>(event: fn(Option<O>) -> I::Event)
-    where
-        WlClipboardListener: Dispatch<I, ()>,
+    fn assert_selection_batches<I: Proxy, O: Proxy>(
+        data_offer: fn(O) -> I::Event,
+        offer: fn(String) -> O::Event,
+        event: fn(Option<O>) -> I::Event,
+    ) where
+        WlClipboardListener: Dispatch<I, ()> + Dispatch<O, ()>,
     {
         let (client, _server) = UnixStream::pair().expect("Create a Wayland socket pair");
         let connection = Connection::from_socket(client).expect("Create a Wayland connection");
         let queue = connection.new_event_queue::<WlClipboardListener>();
         let device = I::inert(connection.backend().downgrade());
         use SelectionChange::{Changed, Cleared, Initial};
+        const TEXT: Option<&[&str]> = Some(&["text/plain"]);
+        const EMPTY: Option<&[&str]> = Some(&[]);
+        const NULL: Option<&[&str]> = None;
         for (received, offers, expected) in [
-            (false, &[true][..], Some(Initial)),
-            (false, &[false][..], None),
-            (false, &[false, true][..], Some(Changed)),
-            (false, &[true, true][..], Some(Changed)),
-            (false, &[true, false][..], Some(Cleared)),
-            (true, &[false][..], Some(Cleared)),
-            (true, &[false, true][..], Some(Changed)),
+            (false, &[TEXT][..], Some(Initial)),
+            (false, &[NULL][..], None),
+            (false, &[NULL, TEXT][..], Some(Changed)),
+            (false, &[TEXT, TEXT][..], Some(Changed)),
+            (false, &[TEXT, NULL][..], Some(Cleared)),
+            (true, &[NULL][..], Some(Cleared)),
+            (true, &[NULL, TEXT][..], Some(Changed)),
+            (false, &[EMPTY][..], None),
+            (true, &[EMPTY][..], Some(Cleared)),
+            (true, &[TEXT, EMPTY][..], Some(Cleared)),
+            (true, &[EMPTY, TEXT][..], Some(Changed)),
         ] {
             let mut state = listener();
             state.selection_received = received;
-            for &has_offer in offers {
-                let id = has_offer.then(|| O::inert(connection.backend().downgrade()));
+            for &mime_types in offers {
+                let id = mime_types.map(|mime_types| {
+                    let id = O::inert(connection.backend().downgrade());
+                    <WlClipboardListener as Dispatch<I, ()>>::event(
+                        &mut state,
+                        &device,
+                        data_offer(id.clone()),
+                        &(),
+                        &connection,
+                        &queue.handle(),
+                    );
+                    for mime_type in mime_types {
+                        <WlClipboardListener as Dispatch<O, ()>>::event(
+                            &mut state,
+                            &id,
+                            offer(mime_type.to_string()),
+                            &(),
+                            &connection,
+                            &queue.handle(),
+                        );
+                    }
+                    id
+                });
                 <WlClipboardListener as Dispatch<I, ()>>::event(
                     &mut state,
                     &device,
@@ -623,18 +658,22 @@ mod tests {
     fn ext_selection_batches_classify_startup() {
         use ext_data_control_device_v1::{Event, ExtDataControlDeviceV1};
         use ext_data_control_offer_v1::ExtDataControlOfferV1;
-        assert_selection_batches::<ExtDataControlDeviceV1, ExtDataControlOfferV1>(|id| {
-            Event::Selection { id }
-        });
+        assert_selection_batches::<ExtDataControlDeviceV1, ExtDataControlOfferV1>(
+            |id| Event::DataOffer { id },
+            |mime_type| ext_data_control_offer_v1::Event::Offer { mime_type },
+            |id| Event::Selection { id },
+        );
     }
 
     #[test]
     fn zwlr_selection_batches_classify_startup() {
         use zwlr_data_control_device_v1::{Event, ZwlrDataControlDeviceV1};
         use zwlr_data_control_offer_v1::ZwlrDataControlOfferV1;
-        assert_selection_batches::<ZwlrDataControlDeviceV1, ZwlrDataControlOfferV1>(|id| {
-            Event::Selection { id }
-        });
+        assert_selection_batches::<ZwlrDataControlDeviceV1, ZwlrDataControlOfferV1>(
+            |id| Event::DataOffer { id },
+            |mime_type| zwlr_data_control_offer_v1::Event::Offer { mime_type },
+            |id| Event::Selection { id },
+        );
     }
 
     fn assert_silent_peer_initialization(cancel: bool) {
