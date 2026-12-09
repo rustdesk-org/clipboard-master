@@ -82,12 +82,22 @@ impl WlClipboardListener {
                 ..Self::default()
             };
             conn.display().get_registry(&queue.handle(), ());
-            probe.initialize_data_device(&mut queue)?;
+            // The first roundtrip binds the globals, the second delivers the seat name.
+            for _ in 0..2 {
+                queue.roundtrip(&mut probe).map_err(io::Error::other)?;
+            }
             if probe.seat_name != seat_name {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "Monitored Wayland seat changed",
                 ));
+            }
+            probe.set_data_device(&queue.handle());
+            queue.roundtrip(&mut probe).map_err(io::Error::other)?;
+            // KWin 5.27 sends no initial selection for an empty clipboard. Report an unknown
+            // state at once rather than wait for an event that will not arrive.
+            if !probe.selection_received {
+                return Err(io::Error::other("Compositor sent no initial selection"));
             }
             Ok(matches!(
                 probe.pending_selection,
@@ -135,13 +145,9 @@ impl WlClipboardListener {
     }
 
     fn initialize_data_device(&mut self, queue: &mut EventQueue<Self>) -> io::Result<()> {
+        self.set_data_device(&queue.handle());
         // Both protocols send an initial selection, including an empty one, after binding.
         self.wait_for_initial_selection(|state| {
-            if state.data_device.is_none()
-                && (!state.seat_name_supported || state.seat_name.is_some())
-            {
-                state.set_data_device(&queue.handle());
-            }
             let dispatched = queue.dispatch_pending(state)?;
             if dispatched > 0 {
                 return Ok(dispatched);
